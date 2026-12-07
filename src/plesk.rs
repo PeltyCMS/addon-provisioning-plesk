@@ -6,7 +6,9 @@
 //! Auth per panel (the server "API key" field):
 //! * cPanel/WHM, API token; header `Authorization: whm <user>:<token>`
 //!   (user from server setting `username`, default `root`).
-//! * Plesk, REST API key, header `X-API-Key`.
+//! * Plesk, REST API key, header `X-API-Key`. Client SSO via
+//!   `POST /api/v2/server/session` → `enterprise/rsession_init.php?PLESKSESSID=…`
+//!   (optional `sso_url` template override).
 //! * DirectAdmin, login key; HTTP Basic `<username>:<key>`, `?json=yes`.
 //! * CyberPanel, admin password; JSON `adminUser`/`adminPass`.
 //! * HestiaCP, `access_key:secret_key` hash, form API with `returncode`.
@@ -47,6 +49,31 @@ async fn plesk(
         raw,
     )
     .await
+}
+
+fn session_id_from_response(r: &Value) -> Option<&str> {
+    r.get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// One-time login URL from REST `POST /api/v2/server/session` (WHMCS-style).
+async fn session_login_url(server: &ServerConn, login: &str) -> ProvisionResult<String> {
+    let r = plesk(
+        server,
+        Method::POST,
+        "/server/session",
+        Some(json!({ "login": login })),
+    )
+    .await?;
+    let id = session_id_from_response(&r).ok_or_else(|| {
+        ProvisionError::Transient("Plesk returned no session token".into())
+    })?;
+    Ok(format!(
+        "{}/enterprise/rsession_init.php?PLESKSESSID={id}",
+        server.base_url.trim_end_matches('/')
+    ))
 }
 
 async fn plesk_cli(server: &ServerConn, cmd: &str, params: &[&str]) -> ProvisionResult<Value> {
@@ -97,7 +124,7 @@ impl ProvisioningModule for Plesk {
     }
 
     fn custom_actions(&self) -> &'static [&'static str] {
-        &["change_password"]
+        &["change_password", "login"]
     }
 
     fn test_connection<'a>(&'a self, server: &'a ServerConn) -> BoxFuture<'a, ProvisionResult<()>> {
@@ -270,6 +297,10 @@ impl ProvisioningModule for Plesk {
                         .map(|_| ())?;
                     Ok(json!({ "password": pw }))
                 }
+                "login" => {
+                    let url = session_login_url(server, u).await?;
+                    Ok(json!({ "url": url }))
+                }
                 _ => Err(ProvisionError::Config(format!("unknown action {action}"))),
             }
         })
@@ -281,6 +312,29 @@ impl ProvisioningModule for Plesk {
         svc: &'a ServiceCtx,
         token: &'a str,
     ) -> BoxFuture<'a, ProvisionResult<Option<String>>> {
-        Box::pin(async move { Ok(pelty_provisioning::sso::template_url(server, svc, token)) })
+        Box::pin(async move {
+            if let Some(u) = pelty_provisioning::sso::template_url(server, svc, token) {
+                return Ok(Some(u));
+            }
+            let u = remote_id(svc)?;
+            Ok(Some(session_login_url(server, u).await?))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_session_id() {
+        assert_eq!(
+            session_id_from_response(&json!({ "id": "df9d386ee5ef13dbcd583c1f616857a2" })),
+            Some("df9d386ee5ef13dbcd583c1f616857a2")
+        );
+        assert!(session_id_from_response(&json!({ "id": "  " })).is_none());
+        assert!(session_id_from_response(&json!({ "id": 12 })).is_none());
+        assert!(session_id_from_response(&json!({})).is_none());
     }
 }
